@@ -1,20 +1,25 @@
 Option Explicit On
 ' ============================================================
-' INVENTOR PRE-JOIN PLATE CORNER FILLETING (v5.0.0 - Simplified)
+' INVENTOR PRE-JOIN PLATE CORNER FILLETING (v5.1.0 - Flexible Naming)
 '
 ' Purpose:
 '   - Runs AFTER nibs are staged, BEFORE nibs are joined to plates.
 '   - Directly finds the vertical thickness edge at every sharp
 '     corner of the plate's broad planar face and fillets it.
-'   - Zero nib-edge guesswork, zero vector-normal orientation bugs.
 ' ============================================================
 
 Class FilletConfig
     ' --- Diagnostic Toggle (Code-Only, No Pop-Ups) ---
     Public Shared EnableDiagnosticLog As Boolean = False       ' True = writes .log file next to assembly
 
-    ' --- Component & Feature Settings ---
-    Public Shared PlateComponentType As String = "PL"
+    ' --- Accepted Plate Naming Conventions ('0' = digit, 'X' = letter) ---
+    Public Shared AllowedPlatePatterns As String() = { _
+        "0000-XXX-XX00-00", _
+        "00000-XXX-XX00-00", _
+        "0000-XX00-00", _
+        "00000-XX00-00"}
+
+    ' --- Feature Settings ---
     Public Shared SkipIfAlreadyFilleted As Boolean = True      ' Prevents duplicate runs on the same plate
     Public Shared FilletRadiusMM As Double = 3.0               ' Corner fillet radius (mm)
 
@@ -29,7 +34,7 @@ End Class
 ' ============================================================
 Sub Main()
     Logger.Start()
-    Logger.Section("STARTING PRE-JOIN PLATE CORNER FILLETING (v5.0)")
+    Logger.Section("STARTING PRE-JOIN PLATE CORNER FILLETING (v5.1)")
 
     Dim AssemblyDoc As Inventor.AssemblyDocument = TryCast(ThisApplication.ActiveDocument, Inventor.AssemblyDocument)
     If AssemblyDoc Is Nothing Then
@@ -41,7 +46,7 @@ Sub Main()
     Try
         Dim PlateDocs As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
         CollectEligiblePlateDocs(AssemblyDoc.ComponentDefinition.Occurrences, PlateDocs)
-        Logger.Info("Unique eligible PL sheet-metal plates found: " & PlateDocs.Count)
+        Logger.Info("Unique eligible sheet-metal plates found: " & PlateDocs.Count)
 
         Dim ProcessedCount As Integer = 0
         Dim FailedCount As Integer = 0
@@ -89,8 +94,7 @@ Sub CollectEligiblePlateDocs( _
         If PartDoc Is Nothing OrElse String.IsNullOrWhiteSpace(PartDoc.FullFileName) Then Continue For
 
         Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
-        Dim M = System.Text.RegularExpressions.Regex.Match(PartName, "^[0-9]{4,5}-[A-Za-z]{3}-([A-Za-z]{2})[0-9]{2}-[0-9]{2}$")
-        If Not M.Success OrElse M.Groups(1).Value.ToUpper() <> FilletConfig.PlateComponentType Then Continue For
+        If Not MatchesAllowedPlatePattern(PartName, FilletConfig.AllowedPlatePatterns) Then Continue For
         If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then Continue For
 
         If Not PlateDocs.ContainsKey(PartDoc.FullFileName) Then
@@ -98,6 +102,40 @@ Sub CollectEligiblePlateDocs( _
         End If
     Next
 End Sub
+
+
+' ============================================================
+' NAMING PATTERN MATCHER ('0' = DIGIT, 'X' = LETTER)
+' ============================================================
+Function MatchesAllowedPlatePattern(Name As String, Patterns As String()) As Boolean
+    If String.IsNullOrWhiteSpace(Name) OrElse Patterns Is Nothing Then Return False
+
+    For Each Pattern As String In Patterns
+        If String.IsNullOrWhiteSpace(Pattern) Then Continue For
+        Dim RegexPattern As String = BuildRegexFromMask(Pattern)
+        If System.Text.RegularExpressions.Regex.IsMatch(Name, RegexPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+            Return True
+        End If
+    Next
+
+    Return False
+End Function
+
+Function BuildRegexFromMask(Mask As String) As String
+    Dim Sb As New System.Text.StringBuilder("^")
+    For Each Ch As Char In Mask.Trim()
+        Select Case Ch
+            Case "0"c
+                Sb.Append("[0-9]")
+            Case "X"c, "x"c
+                Sb.Append("[A-Za-z]")
+            Case Else
+                Sb.Append(System.Text.RegularExpressions.Regex.Escape(Ch.ToString()))
+        End Select
+    Next
+    Sb.Append("$")
+    Return Sb.ToString()
+End Function
 
 
 ' ============================================================
@@ -151,8 +189,7 @@ Function FilletPlateCorners(PlateDoc As Inventor.PartDocument) As Boolean
         Return False
     End If
 
-    ' 4. Collect all boundary edges of MainFace so we can instantly identify
-    '    which edge at each vertex goes through the plate thickness.
+    ' 4. Collect all boundary edges of MainFace
     Dim MainFaceEdgeKeys As New System.Collections.Generic.HashSet(Of Integer)
     Dim CornerVertices As New System.Collections.Generic.List(Of Inventor.Vertex)
     Dim SeenVertexKeys As New System.Collections.Generic.HashSet(Of Integer)
@@ -171,7 +208,7 @@ Function FilletPlateCorners(PlateDoc As Inventor.PartDocument) As Boolean
         Next
     Next
 
-    ' 5. For each vertex on MainFace, grab the thickness edge (the edge NOT in MainFaceEdgeKeys)
+    ' 5. Grab the thickness edge at each vertex on MainFace
     Dim CornerEdgesToFillet As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
     Dim QueuedEdgeKeys As New System.Collections.Generic.HashSet(Of Integer)
 
@@ -191,7 +228,6 @@ Function FilletPlateCorners(PlateDoc As Inventor.PartDocument) As Boolean
         If ThicknessEdge Is Nothing OrElse InPlaneEdges.Count < 2 Then Continue For
         If Not QueuedEdgeKeys.Add(ThicknessEdge.TransientKey) Then Continue For
 
-        ' Check turn angle and concavity
         Dim TurnAngleDeg As Double = 0
         Dim IsConcave As Boolean = False
         If Not AnalyzeCorner(MainFace, Vtx, InPlaneEdges(0), InPlaneEdges(1), TurnAngleDeg, IsConcave) Then Continue For
@@ -216,7 +252,6 @@ Function FilletPlateCorners(PlateDoc As Inventor.PartDocument) As Boolean
             Feat.Name = "NIB_AUTO_FILLET_CORNERS"
             Logger.Success("Created NIB_AUTO_FILLET_CORNERS across " & CornerEdgesToFillet.Count & " corner(s).")
         Catch
-            ' Per-edge fallback in case one tight corner rejects the radius
             Logger.Warning("Batch fillet failed; applying per-edge fallback...")
             Dim Count As Integer = 0
             For i As Integer = 1 To CornerEdgesToFillet.Count
@@ -227,7 +262,7 @@ Function FilletPlateCorners(PlateDoc As Inventor.PartDocument) As Boolean
                     Count += 1
                     Feat.Name = "NIB_AUTO_FILLET_CORNERS_" & Count.ToString("000")
                 Catch exEdge As Exception
-                    Logger.Debug("Skipped edge " & i & ": " & exEdge.Message)
+                    Logger.Debug("Skipped single edge " & i & ": " & exEdge.Message)
                 End Try
             Next
             Logger.Success("Created " & Count & "/" & CornerEdgesToFillet.Count & " individual corner fillets.")
@@ -268,7 +303,6 @@ Function AnalyzeCorner( _
         If Bisector.Length < 0.000001 Then Return False
         Bisector.Normalize()
 
-        ' Step 0.2 mm along the bisector: if off the metal face, the corner is CONCAVE
         Dim TestPt As Inventor.Point = ThisApplication.TransientGeometry.CreatePoint( _
             CornerVtx.Point.X + (Bisector.X * 0.02), _
             CornerVtx.Point.Y + (Bisector.Y * 0.02), _
@@ -334,21 +368,11 @@ Class Logger
         If FilletConfig.EnableDiagnosticLog Then Lines.Add(vbCrLf & "--- " & Title & " ---")
     End Sub
 
-    Public Shared Sub Info(Msg As String)
-		Log("INFO", Msg)
-	End Sub
-    Public Shared Sub Success(Msg As String)
-		Log("SUCCESS", Msg)
-	End Sub
-    Public Shared Sub Warning(Msg As String)
-		Log("WARNING", Msg)
-	End Sub
-    Public Shared Sub [Error](Msg As String)
-		Log("ERROR", Msg)
-	End Sub
-    Public Shared Sub Debug(Msg As String)
-		Log("DEBUG", Msg)
-	End Sub
+    Public Shared Sub Info(Msg As String) : Log("INFO", Msg) : End Sub
+    Public Shared Sub Success(Msg As String) : Log("SUCCESS", Msg) : End Sub
+    Public Shared Sub Warning(Msg As String) : Log("WARNING", Msg) : End Sub
+    Public Shared Sub [Error](Msg As String) : Log("ERROR", Msg) : End Sub
+    Public Shared Sub Debug(Msg As String) : Log("DEBUG", Msg) : End Sub
 
     Private Shared Sub Log(Level As String, Msg As String)
         If FilletConfig.EnableDiagnosticLog Then
