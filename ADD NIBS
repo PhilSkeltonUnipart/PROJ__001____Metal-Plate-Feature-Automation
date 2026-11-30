@@ -1,0 +1,4 @@
+' Runs your external rules in exact top-to-bottom order
+iLogicVb.RunExternalRule("ADD NIBS-1-Geometry_Positioning")
+iLogicVb.RunExternalRule("ADD NIBS-2filleting")
+iLogicVb.RunExternalRule("ADD NIBS-3-Geometry_Joining")

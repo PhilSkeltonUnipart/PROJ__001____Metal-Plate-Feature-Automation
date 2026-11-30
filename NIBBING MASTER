@@ -1,4 +1,0 @@
-' Runs the external rules in exact top-to-bottom order
-iLogicVb.RunExternalRule("INVENTOR ASSEMBLY SCANNER")
-iLogicVb.RunExternalRule("Post-Nib-Filleting")
-iLogicVb.RunExternalRule("CopyObjectandCombineTest")
