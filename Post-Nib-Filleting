@@ -1,6 +1,6 @@
 Option Explicit On
 ' ============================================================
-' INVENTOR AUTOMATED PLATE CORNER FILLETING (v4.0.0 - Pre-Join)
+' INVENTOR AUTOMATED PLATE CORNER FILLETING (v4.0.1 - Pre-Join)
 '
 ' Purpose:
 '   - Runs from the active assembly AFTER nibs are staged,
