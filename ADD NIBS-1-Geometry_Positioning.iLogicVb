@@ -1,6 +1,6 @@
 Option Explicit On
 ' ============================================================
-' INVENTOR NIB AUTOMATION (V0.8.3 - Variables)
+' INVENTOR NIB AUTOMATION (V0.8.4 - Flexible Plate Naming)
 '
 ' Automatically matches each plate's measured physical thickness
 ' to <X>mm-STD-NIB.ipt in the local or central server folder.
@@ -15,13 +15,19 @@ Class NibConfig
     Public Shared EnableDiagnosticLog As Boolean = False   ' True = writes .log file next to assembly
     Public Shared ShowCandidateMarkers As Boolean = False  ' True = draws 3D crosses in assembly view
 
-    ' --- Component & Reference Rules ---
-    Public Shared PlateComponentType As String = "PL"
+    ' --- Accepted Plate Naming Conventions ('0' = digit, 'X' = letter) ---
+    Public Shared AllowedPlatePatterns As String() = { _
+        "0000-XXX-XX00-00", _
+        "00000-XXX-XX00-00", _
+        "0000-XX00-00", _
+        "00000-XX00-00"}
+
+    ' --- Nib Reference Rules ---
     Public Shared NibFileSuffix As String = "mm-STD-NIB.ipt"
     Public Shared CentralNibFolder As String = "V:\05 Engineering\05-02 CAD\AutoDesk\UCT - Content Centre\01 - USER COMMAND AUTOMATION GEOMETRY"
     Public Shared MaxStagingOccurrences As Integer = 1000
 
-	' --- Nibbing Edge & Spacing Rules (mm) ---
+    ' --- Nibbing Edge & Spacing Rules (mm) ---
     Public Shared MinimumNibEdgeLengthMM As Double = 24.0         ' Lowered from 150 mm so shorter edges can still take nibs
     Public Shared ExternalEndClearanceMM As Double = 12.0         ' Distance from external corners (was 75 mm)
     Public Shared InternalEndClearanceMM As Double = 10.0         ' Distance from internal corners (was 50 mm)
@@ -29,7 +35,7 @@ Class NibConfig
     Public Shared ExternalMinimumUsableLengthMM As Double = 0.0   ' Set to 0 so edges that only fit 1 centered nib still work
     Public Shared InternalMinimumUsableLengthMM As Double = 0.0   ' Set to 0 so edges that only fit 1 centered nib still work
     Public Shared MinimumNibCentreSeparationMM As Double = 18.0   ' Lower spacing bound (was 150 mm)
-    Public Shared LongEdgeThresholdRatio As Double = 0.75		  ' Used by "Internal openings - long edges only"
+    Public Shared LongEdgeThresholdRatio As Double = 0.75         ' Used by "Internal openings - long edges only"
 
     ' --- Geometry & Join Tolerances ---
     Public Shared NibJoinOverlapMM As Double = 2.0
@@ -99,7 +105,7 @@ Sub Main()
 
         Logger.Section("SCAN SUMMARY")
         Logger.Info("Subassemblies: " & Stats.SubAssemblies & " | Total Parts: " & Stats.TotalParts & _
-                    " | PL Sheet Metal: " & Stats.EligiblePlates & " | Invalid Names: " & Stats.InvalidNames)
+                    " | Eligible Sheet Metal: " & Stats.EligiblePlates & " | Unmatched Names: " & Stats.InvalidNames)
         Logger.Success("Run completed.")
 
     Catch ex As Exception
@@ -118,7 +124,7 @@ Class ScanStats
     Public TotalOccurrences As Integer = 0
     Public TotalParts As Integer = 0
     Public SheetMetalParts As Integer = 0
-    Public PLComponents As Integer = 0
+    Public MatchedNameParts As Integer = 0
     Public EligiblePlates As Integer = 0
     Public InvalidNames As Integer = 0
     Public SubAssemblies As Integer = 0
@@ -176,18 +182,15 @@ Sub ScanOccurrences( _
         Dim PartDoc As Inventor.PartDocument = CType(Occ.Definition.Document, Inventor.PartDocument)
         Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
 
-        Dim CompType As String = ""
-        If Not TryParsePartType(PartName, CompType) Then
+        If Not MatchesAllowedPlatePattern(PartName, NibConfig.AllowedPlatePatterns) Then
             Stats.InvalidNames += 1
-            Logger.Warning("Invalid part filename format: " & PartName)
+            Logger.Info("Skipped part (filename does not match allowed plate patterns): " & PartName)
             Continue For
         End If
-
-        If CompType <> NibConfig.PlateComponentType Then Continue For
-        Stats.PLComponents += 1
+        Stats.MatchedNameParts += 1
 
         If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then
-            Logger.Warning("PL part is not sheet metal: " & PartName)
+            Logger.Warning("Matched part is not sheet metal: " & PartName)
             Continue For
         End If
         Stats.SheetMetalParts += 1
@@ -219,6 +222,40 @@ End Sub
 
 
 ' ============================================================
+' NAMING PATTERN MATCHER ('0' = DIGIT, 'X' = LETTER)
+' ============================================================
+Function MatchesAllowedPlatePattern(Name As String, Patterns As String()) As Boolean
+    If String.IsNullOrWhiteSpace(Name) OrElse Patterns Is Nothing Then Return False
+
+    For Each Pattern As String In Patterns
+        If String.IsNullOrWhiteSpace(Pattern) Then Continue For
+        Dim RegexPattern As String = BuildRegexFromMask(Pattern)
+        If System.Text.RegularExpressions.Regex.IsMatch(Name, RegexPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+            Return True
+        End If
+    Next
+
+    Return False
+End Function
+
+Function BuildRegexFromMask(Mask As String) As String
+    Dim Sb As New System.Text.StringBuilder("^")
+    For Each Ch As Char In Mask.Trim()
+        Select Case Ch
+            Case "0"c
+                Sb.Append("[0-9]")
+            Case "X"c, "x"c
+                Sb.Append("[A-Za-z]")
+            Case Else
+                Sb.Append(System.Text.RegularExpressions.Regex.Escape(Ch.ToString()))
+        End Select
+    Next
+    Sb.Append("$")
+    Return Sb.ToString()
+End Function
+
+
+' ============================================================
 ' THICKNESS-BASED NIB RESOLVER
 ' ============================================================
 Function ResolveNibForThickness( _
@@ -226,7 +263,6 @@ Function ResolveNibForThickness( _
     PhysicalThicknessMM As Double, _
     NibCache As System.Collections.Generic.Dictionary(Of String, String)) As String
 
-    ' Format thickness cleanly: e.g. 3.0 -> "3", 6.0 -> "6", 1.5 -> "1.5"
     Dim RoundedMM As Double = Math.Round(PhysicalThicknessMM, 1)
     Dim ThicknessLabel As String = RoundedMM.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)
     Dim TargetFileName As String = ThicknessLabel & NibConfig.NibFileSuffix
@@ -264,7 +300,6 @@ Function ResolveNibForThickness( _
         End Try
     End If
 
-    ' Cache result (even if empty) so we only check disk once per thickness
     NibCache(TargetFileName) = FoundPath
     Return FoundPath
 End Function
@@ -341,12 +376,10 @@ Sub AnalyzePlateGeometry( _
                 If UsableLengthMM < MinUsableMM Then Continue For
                 If NibProfile = "Internal openings - long edges only" AndAlso EdgeLengthMM < (LongestEdgeMM * NibConfig.LongEdgeThresholdRatio) Then Continue For
 
-                ' --- UPDATED SPACING LOGIC (18–25 mm pitch + single centred nib for short edges) ---
                 Dim IntervalCount As Integer = CInt(Math.Ceiling(UsableLengthMM / NibConfig.MaximumNibSpacingMM))
                 If IsClosed AndAlso IntervalCount < 2 Then IntervalCount = 2
 
                 If Not IsClosed AndAlso UsableLengthMM < NibConfig.MinimumNibCentreSeparationMM Then
-                    ' Usable span is too short for 2 nibs at >= 18 mm apart, so place 1 nib dead-centre
                     AddNibPlacementAndMarker( _
                         PartDoc, MainFace, Edge, EdgeLengthMM / 2.0, PhysicalThicknessMM, NibFilePath, _
                         OccurrenceTransform, IsOuter, InternalMarkers, ExternalMarkers, Placements)
@@ -367,7 +400,6 @@ Sub AnalyzePlateGeometry( _
                             OccurrenceTransform, IsOuter, InternalMarkers, ExternalMarkers, Placements)
                     Next
                 End If
-                ' ----------------------------------------------------------------------------------
             Next
         Next
     Next
@@ -504,9 +536,7 @@ Sub GenerateNibGeometryInPlateParts( _
     Placements As System.Collections.Generic.List(Of NibPlacement), _
     StagingOccurrences As System.Collections.Generic.List(Of Inventor.ComponentOccurrence))
 
-    ' Validate each unique nib file once and cache its thickness
     Dim NibThicknessCache As New System.Collections.Generic.Dictionary(Of String, Double)(StringComparer.OrdinalIgnoreCase)
-
     Dim ProcessedFiles As New System.Collections.Generic.HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
 
     For Each P As NibPlacement In Placements
@@ -763,13 +793,6 @@ Function GetPhysicalPlateThicknessMM(PartDoc As Inventor.PartDocument, ByRef Par
     End Try
 End Function
 
-Function TryParsePartType(Name As String, ByRef ComponentType As String) As Boolean
-    Dim M = System.Text.RegularExpressions.Regex.Match(Name, "^[0-9]{4}-[A-Za-z]{3}-([A-Za-z]{2})[0-9]{2}-[0-9]{2}$")
-    If Not M.Success Then Return False
-    ComponentType = M.Groups(1).Value.ToUpper()
-    Return True
-End Function
-
 
 ' ============================================================
 ' CLIENT GRAPHICS MARKERS (CONTROLLED BY NibConfig.ShowCandidateMarkers)
@@ -833,7 +856,7 @@ Sub SaveLogIfEnabled(AssemblyDoc As Inventor.AssemblyDocument)
                                   System.IO.Path.GetTempPath())
         Dim BaseName As String = If(AssemblyDoc IsNot Nothing, _
                                     System.IO.Path.GetFileNameWithoutExtension(AssemblyDoc.FullFileName), _
-                                    "NibAutomation")
+                                    "PlateFilleting")
         Dim LogPath As String = System.IO.Path.Combine(Folder, BaseName & "_NibLog_" & DateTime.Now.ToString("yyyyMMdd_HHmmss") & ".log")
         System.IO.File.WriteAllText(LogPath, Logger.GetText())
     Catch
@@ -853,21 +876,11 @@ Class Logger
         WriteRaw(vbCrLf & "--- " & Title & " ---")
     End Sub
 
-    Public Shared Sub Info(Msg As String)
-        Log("INFO", Msg)
-    End Sub
-    Public Shared Sub Success(Msg As String)
-        Log("SUCCESS", Msg)
-    End Sub
-    Public Shared Sub Warning(Msg As String)
-        Log("WARNING", Msg)
-    End Sub
-    Public Shared Sub [Error](Msg As String)
-        Log("ERROR", Msg)
-    End Sub
-    Public Shared Sub Debug(Msg As String)
-        Log("DEBUG", Msg)
-    End Sub
+    Public Shared Sub Info(Msg As String) : Log("INFO", Msg) : End Sub
+    Public Shared Sub Success(Msg As String) : Log("SUCCESS", Msg) : End Sub
+    Public Shared Sub Warning(Msg As String) : Log("WARNING", Msg) : End Sub
+    Public Shared Sub [Error](Msg As String) : Log("ERROR", Msg) : End Sub
+    Public Shared Sub Debug(Msg As String) : Log("DEBUG", Msg) : End Sub
 
     Private Shared Sub Log(Level As String, Msg As String)
         If Not NibConfig.EnableDiagnosticLog Then Exit Sub
