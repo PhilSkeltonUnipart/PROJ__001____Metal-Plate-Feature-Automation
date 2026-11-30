@@ -1,0 +1,99 @@
+Option Explicit On
+AddReference "System.Windows.Forms"
+AddReference "System.Drawing"
+
+' ============================================================
+' MASTER RULE: ADD NIBS (Inventor Native Font & Theme Styling)
+' ============================================================
+
+
+Sub Main()
+    ' 1. Run the first script (interactive profile selection + geometry positioning)
+    iLogicVb.RunExternalRule("ADD NIBS-1-Geometry_Positioning")
+
+    ' 2. Create and show the modeless "In Progress" banner for steps 2 & 3
+    Dim progressForm As New System.Windows.Forms.Form()
+    With progressForm
+        .Text = "Nibbing Automation"
+        .FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog
+        .StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
+        .ControlBox = False
+        .TopMost = True
+        .BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
+        .ClientSize = New System.Drawing.Size(340, 90)
+    End With
+
+    Dim progressLabel As New System.Windows.Forms.Label()
+    With progressLabel
+        .Text = "Nibbing in progress, grab a coffee!"
+        .Font = New System.Drawing.Font("Artifakt Element", 10.0F, System.Drawing.FontStyle.Regular)
+        .ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
+        .TextAlign = System.Drawing.ContentAlignment.MiddleCenter
+        .Dock = System.Windows.Forms.DockStyle.Fill
+    End With
+    progressForm.Controls.Add(progressLabel)
+
+    progressForm.Show()
+    System.Windows.Forms.Application.DoEvents()
+
+    Try
+        ' 3. Run the remaining automated rules while the banner is displayed
+        iLogicVb.RunExternalRule("ADD NIBS-2-filleting")
+        System.Windows.Forms.Application.DoEvents()
+
+        iLogicVb.RunExternalRule("ADD NIBS-3-Geometry_Joining")
+        System.Windows.Forms.Application.DoEvents()
+
+    Finally
+        ' 4. Always close the progress banner even if a sub-rule hits an error
+        If progressForm IsNot Nothing AndAlso Not progressForm.IsDisposed Then
+            progressForm.Close()
+            progressForm.Dispose()
+        End If
+    End Try
+
+    ' 5. Show the final modal completion dialog with a "Continue" button
+    ShowCompletionDialog()
+End Sub
+
+
+Sub ShowCompletionDialog()
+    Dim doneForm As New System.Windows.Forms.Form()
+    With doneForm
+        .Text = "Nibbing Complete"
+        .FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog
+        .StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen
+        .MinimizeBox = False
+        .MaximizeBox = False
+        .TopMost = True
+        .BackColor = System.Drawing.Color.FromArgb(245, 245, 245)
+        .ClientSize = New System.Drawing.Size(380, 128)
+    End With
+
+    Dim msgLabel As New System.Windows.Forms.Label()
+    With msgLabel
+        .Text = "All done! Now get back to work you filthy animal!"
+        .Font = New System.Drawing.Font("Artifakt Element", 9.75F, System.Drawing.FontStyle.Regular)
+        .ForeColor = System.Drawing.Color.FromArgb(40, 40, 40)
+        .TextAlign = System.Drawing.ContentAlignment.MiddleCenter
+        .Location = New System.Drawing.Point(15, 16)
+        .Size = New System.Drawing.Size(350, 45)
+    End With
+
+    Dim continueBtn As New System.Windows.Forms.Button()
+    With continueBtn
+        .Text = "Continue"
+        .Font = New System.Drawing.Font("Artifakt Element", 9.0F, System.Drawing.FontStyle.Regular)
+        .FlatStyle = System.Windows.Forms.FlatStyle.System
+        .Size = New System.Drawing.Size(105, 30)
+        .Location = New System.Drawing.Point((doneForm.ClientSize.Width - 105) \ 2, 78)
+        .DialogResult = System.Windows.Forms.DialogResult.OK
+    End With
+
+    doneForm.Controls.Add(msgLabel)
+    doneForm.Controls.Add(continueBtn)
+    doneForm.AcceptButton = continueBtn
+
+    doneForm.ShowDialog()
+    doneForm.Dispose()
+End Sub
