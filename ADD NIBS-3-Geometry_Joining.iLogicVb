@@ -1,13 +1,20 @@
 ' ============================================================
 ' USER CONFIGURATION & TOGGLES
 ' ============================================================
-' V0.9.2 - Variable changes
+' V0.9.3 - Flexible Plate Naming
 
 
 Class JoinConfig
     ' --- Pop-Up Toggles (Code-Only) ---
     Public Shared ShowCompletionPopup As Boolean = False   ' True = shows "Done! Merged and deleted..." pop-up
     Public Shared ShowNoMatchPopup As Boolean = False      ' True = shows "No matching plates or nibs found." pop-up
+
+    ' --- Accepted Plate Naming Conventions ('0' = digit, 'X' = letter) ---
+    Public Shared AllowedPlatePatterns As String() = { _
+        "0000-XXX-XX00-00", _
+        "00000-XXX-XX00-00", _
+        "0000-XX00-00", _
+        "00000-XX00-00"}
 End Class
 
 
@@ -33,7 +40,7 @@ Sub Main()
 
         If System.Text.RegularExpressions.Regex.IsMatch(fName, "^\d+(\.\d+)?mm-STD-NIB$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
             oNibs.Add(oOcc)
-        ElseIf System.Text.RegularExpressions.Regex.IsMatch(fName, "^\d{4,5}-[A-Za-z]{3}-[A-Za-z]{2}\d{2}-\d{2}$") Then
+        ElseIf MatchesAllowedPlatePattern(fName, JoinConfig.AllowedPlatePatterns) Then
             oPlates.Add(oOcc)
         End If
     Next
@@ -181,3 +188,37 @@ Sub Main()
         MessageBox.Show("Error: " & ex.Message, "iLogic")
     End Try
 End Sub
+
+
+' ============================================================
+' NAMING PATTERN MATCHER ('0' = DIGIT, 'X' = LETTER)
+' ============================================================
+Function MatchesAllowedPlatePattern(Name As String, Patterns As String()) As Boolean
+    If String.IsNullOrWhiteSpace(Name) OrElse Patterns Is Nothing Then Return False
+
+    For Each Pattern As String In Patterns
+        If String.IsNullOrWhiteSpace(Pattern) Then Continue For
+        Dim RegexPattern As String = BuildRegexFromMask(Pattern)
+        If System.Text.RegularExpressions.Regex.IsMatch(Name, RegexPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+            Return True
+        End If
+    Next
+
+    Return False
+End Function
+
+Function BuildRegexFromMask(Mask As String) As String
+    Dim Sb As New System.Text.StringBuilder("^")
+    For Each Ch As Char In Mask.Trim()
+        Select Case Ch
+            Case "0"c
+                Sb.Append("[0-9]")
+            Case "X"c, "x"c
+                Sb.Append("[A-Za-z]")
+            Case Else
+                Sb.Append(System.Text.RegularExpressions.Regex.Escape(Ch.ToString()))
+        End Select
+    Next
+    Sb.Append("$")
+    Return Sb.ToString()
+End Function
