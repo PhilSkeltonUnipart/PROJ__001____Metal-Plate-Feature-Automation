@@ -1,46 +1,31 @@
 Option Explicit On
 ' ============================================================
-' INVENTOR AUTOMATED PLATE CORNER FILLETING (v0.3.3 - Variable Changes)
+' INVENTOR AUTOMATED PLATE CORNER FILLETING (v4.0.0 - Pre-Join)
 '
 ' Purpose:
-'   - Runs from the active assembly AFTER nibs have been sculpted/joined
-'     into PL sheet-metal plates.
-'   - Ignores leftover surface bodies (e.g., from Sculpt features) and
-'     targets the single solid sheet-metal body.
+'   - Runs from the active assembly AFTER nibs are staged,
+'     but BEFORE nibs are joined into the PL plates.
+'   - Fillets only the plate's own corners (leaving nibs untouched).
 '   - Uses SheetMetalFeatures.FilletFeatures so fillets build cleanly
 '     inside the Folded Model tree.
-'   - Distinguishes semi-circular/short nib root junctions from standard
-'     plate corners via edge length & concave topology.
 ' ============================================================
 
-
-' ============================================================
-' USER CONFIGURATION & TOGGLES (EDIT RULES HERE)
-' ============================================================
 Class FilletConfig
     ' --- Diagnostic Toggle (Code-Only, No Pop-Ups) ---
-    Public Shared EnableDiagnosticLog As Boolean = True       ' True = writes .log file next to assembly
+    Public Shared EnableDiagnosticLog As Boolean = False      ' True = writes .log file next to assembly
 
     ' --- Component Filtering ---
     Public Shared PlateComponentType As String = "PL"
-    Public Shared SkipIfAlreadyFilleted As Boolean = True      ' Prevents duplicate runs on the same plate
+    Public Shared SkipIfAlreadyFilleted As Boolean = True     ' Prevents duplicate runs on the same plate
 
-' --- Geometric Nib Recognition ---
-    Public Shared MaxNibEdgeLengthMM As Double = 10.0          ' Max length (mm) of a nib side wall
-    Public Shared MinPlateEdgeAdjacentToNibMM As Double = 2.0  ' Lowered so nibs 12mm from corners still match!
-
-    ' --- Nib-to-Plate Junction Fillet Rules ---
-    Public Shared FilletNibJunctions As Boolean = True           ' Fillet sharp inner roots where nib meets plate
-    Public Shared NibJunctionFilletRadiusMM As Double = 0.75      ' Radius (mm) for nib-to-plate root corners
-
-    ' --- Standard Plate Corner Fillet Rules ---
-    Public Shared FilletPlateCorners As Boolean = True           ' Fillet standard plate corners
-    Public Shared PlateCornerFilletRadiusMM As Double = 3.0      ' Radius (mm) for standard plate corners
-    Public Shared PlateCornersConcaveOnly As Boolean = False     ' Changed to False so sharp plate corners get filleted too!
+    ' --- Plate Corner Fillet Rules ---
+    Public Shared FilletPlateCorners As Boolean = True          ' Master switch for plate corner filleting
+    Public Shared PlateCornerFilletRadiusMM As Double = 3.0     ' Radius (mm) for plate corners
+    Public Shared PlateCornersConcaveOnly As Boolean = False    ' True = internal cutout corners only; False = all corners
 
     ' --- Geometric Classification Tolerances ---
-    Public Shared MinimumCornerAngleDeg As Double = 15.0         ' Ignore smooth/tangent curves (< 15 deg corner turn)
-    Public Shared OrientationToleranceDegrees As Double = 2.0    ' Tolerance for vertical thickness-direction edges
+    Public Shared MinimumCornerAngleDeg As Double = 15.0        ' Ignore smooth/tangent curves (< 15 deg corner turn)
+    Public Shared OrientationToleranceDegrees As Double = 2.0   ' Tolerance for vertical thickness-direction edges
 End Class
 
 
@@ -49,7 +34,7 @@ End Class
 ' ============================================================
 Sub Main()
     Logger.Start()
-    Logger.Section("STARTING AUTOMATED PLATE FILLETING (v3.0)")
+    Logger.Section("STARTING PRE-JOIN PLATE FILLETING (v4.0)")
 
     Dim AssemblyDoc As Inventor.AssemblyDocument = Nothing
 
@@ -64,7 +49,11 @@ Sub Main()
         AssemblyDoc = CType(ActiveDoc, Inventor.AssemblyDocument)
         Logger.Info("Assembly: " & AssemblyDoc.DisplayName)
 
-        ' Collect unique eligible PL sheet-metal plate documents from the assembly
+        If Not FilletConfig.FilletPlateCorners Then
+            Logger.Info("FilletPlateCorners is False. Exiting.")
+            Exit Sub
+        End If
+
         Dim PlateDocs As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
         CollectEligiblePlateDocs(AssemblyDoc.ComponentDefinition.Occurrences, PlateDocs)
 
@@ -86,7 +75,7 @@ Sub Main()
 
         Logger.Section("FILLETING SUMMARY")
         Logger.Info("Plates processed: " & ProcessedCount & " | Skipped/Failed: " & FailedCount)
-        Logger.Success("Filleting automation completed.")
+        Logger.Success("Pre-join filleting automation completed.")
 
     Catch ex As Exception
         Logger.Error("UNEXPECTED ERROR: " & ex.Message)
@@ -128,6 +117,7 @@ Sub CollectEligiblePlateDocs( _
     Next
 End Sub
 
+
 ' ============================================================
 ' PER-PLATE CORNER DETECTION & FILLET EXECUTION
 ' ============================================================
@@ -153,7 +143,7 @@ Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
         Next
     End If
 
-    ' 2. Find the single SOLID body (explicitly ignores leftover Sculpt surface bodies)
+    ' 2. Find the single solid body
     Dim PlateBody As Inventor.SurfaceBody = GetSingleSolidBody(SMDef)
     If PlateBody Is Nothing Then
         Logger.Warning("Skipped (expected 1 solid body; found 0 or multiple solid bodies).")
@@ -173,7 +163,6 @@ Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
         Return False
     End If
 
-    Dim NibJunctionEdges As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
     Dim PlateCornerEdges As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
     Dim SeenEdgeKeys As New System.Collections.Generic.HashSet(Of Integer)
 
@@ -193,7 +182,7 @@ Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
         Next
     Next
 
-    ' Classify each corner vertex by its connected vertical edge and adjacent in-plane edge lengths
+    ' 5. Queue every vertical corner edge meeting the angle and concavity rules
     For Each Vtx As Inventor.Vertex In LoopVertices
         Dim VerticalEdge As Inventor.Edge = Nothing
         Dim InPlaneEdges As New System.Collections.Generic.List(Of Inventor.Edge)
@@ -211,61 +200,29 @@ Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
         If VerticalEdge Is Nothing OrElse InPlaneEdges.Count < 2 Then Continue For
         If Not SeenEdgeKeys.Add(VerticalEdge.TransientKey) Then Continue For
 
-        ' Check corner turn angle and whether the corner is concave (re-entrant) or convex
         Dim TurnAngleDeg As Double = 0
         Dim IsConcave As Boolean = False
         If Not AnalyzeCornerGeometry(MainFace, Vtx, InPlaneEdges(0), InPlaneEdges(1), TurnAngleDeg, IsConcave) Then Continue For
         If TurnAngleDeg < FilletConfig.MinimumCornerAngleDeg Then Continue For
 
-        ' --- UPDATED CORNER CLASSIFICATION BLOCK ---
-        Dim Len1MM As Double = GetEdgeLengthMM(PlateDoc, InPlaneEdges(0))
-        Dim Len2MM As Double = GetEdgeLengthMM(PlateDoc, InPlaneEdges(1))
-        Dim ShorterMM As Double = Math.Min(Len1MM, Len2MM)
-        Dim LongerMM As Double = Math.Max(Len1MM, Len2MM)
-
-        ' 1. Nib-to-plate root corner: CONCAVE corner where at least one edge is a short nib wall
-        Dim IsNibRootCorner As Boolean = _
-            IsConcave AndAlso _
-            (ShorterMM <= FilletConfig.MaxNibEdgeLengthMM) AndAlso _
-            (LongerMM >= FilletConfig.MinPlateEdgeAdjacentToNibMM)
-
-        If IsNibRootCorner Then
-            If FilletConfig.FilletNibJunctions Then
-                NibJunctionEdges.Add(VerticalEdge)
-                Logger.Debug("Nib root corner queued (edges: " & Math.Round(ShorterMM, 2) & " mm & " & Math.Round(LongerMM, 2) & " mm)")
-            End If
-        ElseIf LongerMM > FilletConfig.MaxNibEdgeLengthMM Then
-            ' 2. Standard plate corner: at least one edge is a main plate edge (> MaxNibEdgeLengthMM)
-            If FilletConfig.FilletPlateCorners Then
-                If Not FilletConfig.PlateCornersConcaveOnly OrElse IsConcave Then
-                    PlateCornerEdges.Add(VerticalEdge)
-                    Logger.Debug("Plate corner queued (edges: " & Math.Round(ShorterMM, 2) & " mm & " & Math.Round(LongerMM, 2) & " mm)")
-                End If
-            End If
+        If Not FilletConfig.PlateCornersConcaveOnly OrElse IsConcave Then
+            PlateCornerEdges.Add(VerticalEdge)
         End If
-        ' -----------------------------------------
     Next
 
-    Logger.Info("Corners queued -> Nib junctions: " & NibJunctionEdges.Count & " | Plate corners: " & PlateCornerEdges.Count)
+    Logger.Info("Plate corners queued: " & PlateCornerEdges.Count)
 
-    If NibJunctionEdges.Count = 0 AndAlso PlateCornerEdges.Count = 0 Then
+    If PlateCornerEdges.Count = 0 Then
         Return True
     End If
 
-    ' 5. Apply SheetMetal FilletFeatures inside an undoable transaction
+    ' 6. Apply SheetMetal FilletFeatures inside an undoable transaction
     Dim Tx As Inventor.Transaction = Nothing
     Try
-        Tx = ThisApplication.TransactionManager.StartTransaction(PlateDoc, "Automated Plate Corner Filleting")
+        Tx = ThisApplication.TransactionManager.StartTransaction(PlateDoc, "Pre-Join Plate Corner Filleting")
 
-        If NibJunctionEdges.Count > 0 Then
-            Dim NibRadCM As Double = PlateDoc.UnitsOfMeasure.ConvertUnits(FilletConfig.NibJunctionFilletRadiusMM, "mm", "cm")
-            ApplyFilletBatchWithFallback(SMFeatures, NibJunctionEdges, NibRadCM, "NIB_AUTO_FILLET_JUNCTIONS")
-        End If
-
-        If PlateCornerEdges.Count > 0 Then
-            Dim PlateRadCM As Double = PlateDoc.UnitsOfMeasure.ConvertUnits(FilletConfig.PlateCornerFilletRadiusMM, "mm", "cm")
-            ApplyFilletBatchWithFallback(SMFeatures, PlateCornerEdges, PlateRadCM, "NIB_AUTO_FILLET_CORNERS")
-        End If
+        Dim PlateRadCM As Double = PlateDoc.UnitsOfMeasure.ConvertUnits(FilletConfig.PlateCornerFilletRadiusMM, "mm", "cm")
+        ApplyFilletBatchWithFallback(SMFeatures, PlateCornerEdges, PlateRadCM, "NIB_AUTO_FILLET_CORNERS")
 
         PlateDoc.Update2(True)
         Tx.End()
@@ -278,8 +235,6 @@ Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
     End Try
 End Function
 
-' Tries to fillet all edges in one clean feature; if one edge fails due to tight local geometry,
-' falls back to filleting edges individually so the remaining corners still succeed.
 Sub ApplyFilletBatchWithFallback( _
     SMFeatures As Inventor.SheetMetalFeatures, _
     Edges As Inventor.EdgeCollection, _
@@ -347,7 +302,6 @@ Function AnalyzeCornerGeometry( _
         If Bisector.Length < 0.000001 Then Return False
         Bisector.Normalize()
 
-        ' Step 0.2 mm along the bisector: if the point lands OFF the metal face, the corner is CONCAVE
         Dim TestPt As Inventor.Point = ThisApplication.TransientGeometry.CreatePoint( _
             CornerVtx.Point.X + (Bisector.X * 0.02), _
             CornerVtx.Point.Y + (Bisector.Y * 0.02), _
@@ -490,20 +444,20 @@ Class Logger
     End Sub
 
     Public Shared Sub Info(Msg As String)
-		Log("INFO", Msg)
-		End Sub
+        Log("INFO", Msg)
+    End Sub
     Public Shared Sub Success(Msg As String)
-		Log("SUCCESS", Msg)
-		End Sub
+        Log("SUCCESS", Msg)
+    End Sub
     Public Shared Sub Warning(Msg As String)
-		Log("WARNING", Msg)
-		End Sub
+        Log("WARNING", Msg)
+    End Sub
     Public Shared Sub [Error](Msg As String)
-		Log("ERROR", Msg)
-		End Sub
+        Log("ERROR", Msg)
+    End Sub
     Public Shared Sub Debug(Msg As String)
-		Log("DEBUG", Msg)
-		End Sub
+        Log("DEBUG", Msg)
+    End Sub
 
     Private Shared Sub Log(Level As String, Msg As String)
         If FilletConfig.EnableDiagnosticLog Then
