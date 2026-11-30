@@ -1,6 +1,6 @@
 Option Explicit On
 ' ============================================================
-' INVENTOR PRE-JOIN PLATE CORNER FILLETING (v5.1.0 - Flexible Naming)
+' INVENTOR PRE-JOIN PLATE CORNER FILLETING (V0.5.2 - Msg log fix)
 '
 ' Purpose:
 '   - Runs AFTER nibs are staged, BEFORE nibs are joined to plates.
@@ -34,7 +34,7 @@ End Class
 ' ============================================================
 Sub Main()
     Logger.Start()
-    Logger.Section("STARTING PRE-JOIN PLATE CORNER FILLETING (v5.1)")
+    Logger.Section("STARTING PRE-JOIN PLATE CORNER FILLETING (v5.2)")
 
     Dim AssemblyDoc As Inventor.AssemblyDocument = TryCast(ThisApplication.ActiveDocument, Inventor.AssemblyDocument)
     If AssemblyDoc Is Nothing Then
@@ -368,11 +368,21 @@ Class Logger
         If FilletConfig.EnableDiagnosticLog Then Lines.Add(vbCrLf & "--- " & Title & " ---")
     End Sub
 
-    Public Shared Sub Info(Msg As String) : Log("INFO", Msg) : End Sub
-    Public Shared Sub Success(Msg As String) : Log("SUCCESS", Msg) : End Sub
-    Public Shared Sub Warning(Msg As String) : Log("WARNING", Msg) : End Sub
-    Public Shared Sub [Error](Msg As String) : Log("ERROR", Msg) : End Sub
-    Public Shared Sub Debug(Msg As String) : Log("DEBUG", Msg) : End Sub
+    Public Shared Sub Info(Msg As String)
+		Log("INFO", Msg)
+	End Sub
+    Public Shared Sub Success(Msg As String)
+		Log("SUCCESS", Msg)
+	End Sub
+    Public Shared Sub Warning(Msg As String)
+		Log("WARNING", Msg)
+	End Sub
+    Public Shared Sub [Error](Msg As String)
+		Log("ERROR", Msg)
+	End Sub
+    Public Shared Sub Debug(Msg As String)
+		Log("DEBUG", Msg)
+	End Sub
 
     Private Shared Sub Log(Level As String, Msg As String)
         If FilletConfig.EnableDiagnosticLog Then
