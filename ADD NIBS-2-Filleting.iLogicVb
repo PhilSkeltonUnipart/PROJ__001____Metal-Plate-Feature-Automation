@@ -1,69 +1,53 @@
 Option Explicit On
 ' ============================================================
-' INVENTOR AUTOMATED PLATE CORNER FILLETING (v4.0.2 - Pre-Join)
+' INVENTOR PRE-JOIN PLATE CORNER FILLETING (v5.0.0 - Simplified)
 '
 ' Purpose:
-'   - Runs from the active assembly AFTER nibs are staged,
-'     but BEFORE nibs are joined into the PL plates.
-'   - Fillets only the plate's own corners (leaving nibs untouched).
-'   - Uses SheetMetalFeatures.FilletFeatures so fillets build cleanly
-'     inside the Folded Model tree.
+'   - Runs AFTER nibs are staged, BEFORE nibs are joined to plates.
+'   - Directly finds the vertical thickness edge at every sharp
+'     corner of the plate's broad planar face and fillets it.
+'   - Zero nib-edge guesswork, zero vector-normal orientation bugs.
 ' ============================================================
 
 Class FilletConfig
     ' --- Diagnostic Toggle (Code-Only, No Pop-Ups) ---
-    Public Shared EnableDiagnosticLog As Boolean = False      ' True = writes .log file next to assembly
+    Public Shared EnableDiagnosticLog As Boolean = False       ' True = writes .log file next to assembly
 
-    ' --- Component Filtering ---
+    ' --- Component & Feature Settings ---
     Public Shared PlateComponentType As String = "PL"
-    Public Shared SkipIfAlreadyFilleted As Boolean = True     ' Prevents duplicate runs on the same plate
+    Public Shared SkipIfAlreadyFilleted As Boolean = True      ' Prevents duplicate runs on the same plate
+    Public Shared FilletRadiusMM As Double = 3.0               ' Corner fillet radius (mm)
 
-    ' --- Plate Corner Fillet Rules ---
-    Public Shared FilletPlateCorners As Boolean = True          ' Master switch for plate corner filleting
-    Public Shared PlateCornerFilletRadiusMM As Double = 3.0     ' Radius (mm) for plate corners
-    Public Shared PlateCornersConcaveOnly As Boolean = False    ' True = internal cutout corners only; False = all corners
-
-    ' --- Geometric Classification Tolerances ---
-    Public Shared MinimumCornerAngleDeg As Double = 15.0        ' Ignore smooth/tangent curves (< 15 deg corner turn)
-    Public Shared OrientationToleranceDegrees As Double = 2.0   ' Tolerance for vertical thickness-direction edges
+    ' --- Corner Filtering Rules ---
+    Public Shared ConcaveCornersOnly As Boolean = False        ' True = internal cutout corners only; False = all corners
+    Public Shared MinimumCornerAngleDeg As Double = 15.0       ' Ignore smooth/tangent curves (< 15 deg turn)
 End Class
 
 
 ' ============================================================
-' MAIN ENTRY POINT (CALL FROM MASTER SCRIPT)
+' MAIN ENTRY POINT
 ' ============================================================
 Sub Main()
     Logger.Start()
-    Logger.Section("STARTING PRE-JOIN PLATE FILLETING (v4.0)")
+    Logger.Section("STARTING PRE-JOIN PLATE CORNER FILLETING (v5.0)")
 
-    Dim AssemblyDoc As Inventor.AssemblyDocument = Nothing
+    Dim AssemblyDoc As Inventor.AssemblyDocument = TryCast(ThisApplication.ActiveDocument, Inventor.AssemblyDocument)
+    If AssemblyDoc Is Nothing Then
+        Logger.Error("Active document is missing or is not an assembly.")
+        SaveLogIfEnabled(Nothing)
+        Exit Sub
+    End If
 
     Try
-        Dim ActiveDoc As Inventor.Document = ThisApplication.ActiveDocument
-        If ActiveDoc Is Nothing OrElse ActiveDoc.DocumentType <> Inventor.DocumentTypeEnum.kAssemblyDocumentObject Then
-            Logger.Error("Active document is missing or is not an assembly.")
-            SaveLogIfEnabled(Nothing)
-            Exit Sub
-        End If
-
-        AssemblyDoc = CType(ActiveDoc, Inventor.AssemblyDocument)
-        Logger.Info("Assembly: " & AssemblyDoc.DisplayName)
-
-        If Not FilletConfig.FilletPlateCorners Then
-            Logger.Info("FilletPlateCorners is False. Exiting.")
-            Exit Sub
-        End If
-
         Dim PlateDocs As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
         CollectEligiblePlateDocs(AssemblyDoc.ComponentDefinition.Occurrences, PlateDocs)
-
         Logger.Info("Unique eligible PL sheet-metal plates found: " & PlateDocs.Count)
 
         Dim ProcessedCount As Integer = 0
         Dim FailedCount As Integer = 0
 
         For Each Kvp In PlateDocs
-            If ProcessPlateFilleting(Kvp.Value) Then
+            If FilletPlateCorners(Kvp.Value) Then
                 ProcessedCount += 1
             Else
                 FailedCount += 1
@@ -75,8 +59,7 @@ Sub Main()
 
         Logger.Section("FILLETING SUMMARY")
         Logger.Info("Plates processed: " & ProcessedCount & " | Skipped/Failed: " & FailedCount)
-        Logger.Success("Pre-join filleting automation completed.")
-
+        Logger.Success("Corner filleting completed.")
     Catch ex As Exception
         Logger.Error("UNEXPECTED ERROR: " & ex.Message)
         Logger.Debug(ex.StackTrace)
@@ -106,9 +89,8 @@ Sub CollectEligiblePlateDocs( _
         If PartDoc Is Nothing OrElse String.IsNullOrWhiteSpace(PartDoc.FullFileName) Then Continue For
 
         Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
-        Dim CompType As String = ""
-        If Not TryParsePartType(PartName, CompType) Then Continue For
-        If CompType <> FilletConfig.PlateComponentType Then Continue For
+        Dim M = System.Text.RegularExpressions.Regex.Match(PartName, "^[0-9]{4,5}-[A-Za-z]{3}-([A-Za-z]{2})[0-9]{2}-[0-9]{2}$")
+        If Not M.Success OrElse M.Groups(1).Value.ToUpper() <> FilletConfig.PlateComponentType Then Continue For
         If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then Continue For
 
         If Not PlateDocs.ContainsKey(PartDoc.FullFileName) Then
@@ -121,15 +103,12 @@ End Sub
 ' ============================================================
 ' PER-PLATE CORNER DETECTION & FILLET EXECUTION
 ' ============================================================
-Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
+Function FilletPlateCorners(PlateDoc As Inventor.PartDocument) As Boolean
     Dim PlateFileName As String = System.IO.Path.GetFileName(PlateDoc.FullFileName)
     Logger.Section("PROCESSING PLATE: " & PlateFileName)
 
     Dim SMDef As Inventor.SheetMetalComponentDefinition = TryCast(PlateDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
-    If SMDef Is Nothing Then
-        Logger.Warning("Skipped (not a SheetMetalComponentDefinition).")
-        Return False
-    End If
+    If SMDef Is Nothing Then Return False
 
     Dim SMFeatures As Inventor.SheetMetalFeatures = CType(SMDef.Features, Inventor.SheetMetalFeatures)
 
@@ -137,151 +116,138 @@ Function ProcessPlateFilleting(PlateDoc As Inventor.PartDocument) As Boolean
     If FilletConfig.SkipIfAlreadyFilleted Then
         For Each F As Inventor.FilletFeature In SMFeatures.FilletFeatures
             If F.Name.StartsWith("NIB_AUTO_FILLET_", StringComparison.OrdinalIgnoreCase) Then
-                Logger.Info("Skipped (already filleted in a previous run).")
+                Logger.Info("Skipped (already filleted).")
                 Return True
             End If
         Next
     End If
 
-    ' 2. Find the single solid body
-    Dim PlateBody As Inventor.SurfaceBody = GetSingleSolidBody(SMDef)
-    If PlateBody Is Nothing Then
-        Logger.Warning("Skipped (expected 1 solid body; found 0 or multiple solid bodies).")
-        Return False
-    End If
+    ' 2. Find the single solid sheet-metal body
+    Dim PlateBody As Inventor.SurfaceBody = Nothing
+    For Each B As Inventor.SurfaceBody In SMDef.SurfaceBodies
+        If B IsNot Nothing AndAlso B.IsSolid Then
+            If PlateBody IsNot Nothing Then
+                Logger.Warning("Skipped (multiple solid bodies found).")
+                Return False
+            End If
+            PlateBody = B
+        End If
+    Next
+    If PlateBody Is Nothing Then Return False
 
-    Dim ThickMM As Double = GetPhysicalPlateThicknessMM(PlateDoc, SMDef)
-    If ThickMM <= 0 Then
-        Logger.Warning("Skipped (unable to determine physical plate thickness).")
-        Return False
-    End If
-
-    ' 3. Identify the broad planar face on the solid body
-    Dim MainFace As Inventor.Face = FindBroadPlanarFace(PlateDoc, PlateBody, ThickMM)
+    ' 3. Find the broad planar face (largest surface area)
+    Dim MainFace As Inventor.Face = Nothing
+    Dim MaxArea As Double = -1.0
+    For Each Face As Inventor.Face In PlateBody.Faces
+        If Face IsNot Nothing AndAlso Face.SurfaceType = Inventor.SurfaceTypeEnum.kPlaneSurface Then
+            If Face.Evaluator.Area > MaxArea Then
+                MaxArea = Face.Evaluator.Area
+                MainFace = Face
+            End If
+        End If
+    Next
     If MainFace Is Nothing Then
-        Logger.Warning("Skipped (no broad planar face found).")
+        Logger.Warning("Skipped (no planar face found).")
         Return False
     End If
 
-    Dim PlateCornerEdges As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
-    Dim SeenEdgeKeys As New System.Collections.Generic.HashSet(Of Integer)
-
-    ' 4. Collect unique vertices from the broad face's boundary edges
-    Dim LoopVertices As New System.Collections.Generic.List(Of Inventor.Vertex)
+    ' 4. Collect all boundary edges of MainFace so we can instantly identify
+    '    which edge at each vertex goes through the plate thickness.
+    Dim MainFaceEdgeKeys As New System.Collections.Generic.HashSet(Of Integer)
+    Dim CornerVertices As New System.Collections.Generic.List(Of Inventor.Vertex)
     Dim SeenVertexKeys As New System.Collections.Generic.HashSet(Of Integer)
 
     For Each LoopObj As Inventor.EdgeLoop In MainFace.EdgeLoops
-        For Each BoundaryEdge As Inventor.Edge In LoopObj.Edges
-            If BoundaryEdge Is Nothing Then Continue For
-            If BoundaryEdge.StartVertex IsNot Nothing AndAlso SeenVertexKeys.Add(BoundaryEdge.StartVertex.TransientKey) Then
-                LoopVertices.Add(BoundaryEdge.StartVertex)
+        For Each Edge As Inventor.Edge In LoopObj.Edges
+            If Edge Is Nothing Then Continue For
+            MainFaceEdgeKeys.Add(Edge.TransientKey)
+
+            If Edge.StartVertex IsNot Nothing AndAlso SeenVertexKeys.Add(Edge.StartVertex.TransientKey) Then
+                CornerVertices.Add(Edge.StartVertex)
             End If
-            If BoundaryEdge.StopVertex IsNot Nothing AndAlso SeenVertexKeys.Add(BoundaryEdge.StopVertex.TransientKey) Then
-                LoopVertices.Add(BoundaryEdge.StopVertex)
+            If Edge.StopVertex IsNot Nothing AndAlso SeenVertexKeys.Add(Edge.StopVertex.TransientKey) Then
+                CornerVertices.Add(Edge.StopVertex)
             End If
         Next
     Next
 
-    ' 5. Queue every vertical corner edge meeting the angle and concavity rules
-    For Each Vtx As Inventor.Vertex In LoopVertices
-        Dim VerticalEdge As Inventor.Edge = Nothing
+    ' 5. For each vertex on MainFace, grab the thickness edge (the edge NOT in MainFaceEdgeKeys)
+    Dim CornerEdgesToFillet As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
+    Dim QueuedEdgeKeys As New System.Collections.Generic.HashSet(Of Integer)
+
+    For Each Vtx As Inventor.Vertex In CornerVertices
+        Dim ThicknessEdge As Inventor.Edge = Nothing
         Dim InPlaneEdges As New System.Collections.Generic.List(Of Inventor.Edge)
 
         For Each ConnectedEdge As Inventor.Edge In Vtx.Edges
             If ConnectedEdge Is Nothing Then Continue For
-            Dim Orientation As String = ClassifyEdgeAgainstFaceNormal(MainFace, ConnectedEdge, FilletConfig.OrientationToleranceDegrees)
-            If Orientation = "THICKNESS-DIRECTION" Then
-                VerticalEdge = ConnectedEdge
-            ElseIf Orientation = "IN-PLANE" Then
+            If MainFaceEdgeKeys.Contains(ConnectedEdge.TransientKey) Then
                 InPlaneEdges.Add(ConnectedEdge)
+            Else
+                ThicknessEdge = ConnectedEdge
             End If
         Next
 
-        If VerticalEdge Is Nothing OrElse InPlaneEdges.Count < 2 Then Continue For
-        If Not SeenEdgeKeys.Add(VerticalEdge.TransientKey) Then Continue For
+        If ThicknessEdge Is Nothing OrElse InPlaneEdges.Count < 2 Then Continue For
+        If Not QueuedEdgeKeys.Add(ThicknessEdge.TransientKey) Then Continue For
 
+        ' Check turn angle and concavity
         Dim TurnAngleDeg As Double = 0
         Dim IsConcave As Boolean = False
-        If Not AnalyzeCornerGeometry(MainFace, Vtx, InPlaneEdges(0), InPlaneEdges(1), TurnAngleDeg, IsConcave) Then Continue For
+        If Not AnalyzeCorner(MainFace, Vtx, InPlaneEdges(0), InPlaneEdges(1), TurnAngleDeg, IsConcave) Then Continue For
         If TurnAngleDeg < FilletConfig.MinimumCornerAngleDeg Then Continue For
 
-        If Not FilletConfig.PlateCornersConcaveOnly OrElse IsConcave Then
-            PlateCornerEdges.Add(VerticalEdge)
+        If Not FilletConfig.ConcaveCornersOnly OrElse IsConcave Then
+            CornerEdgesToFillet.Add(ThicknessEdge)
         End If
     Next
 
-    Logger.Info("Plate corners queued: " & PlateCornerEdges.Count)
+    Logger.Info("Corner edges queued for filleting: " & CornerEdgesToFillet.Count)
+    If CornerEdgesToFillet.Count = 0 Then Return True
 
-    If PlateCornerEdges.Count = 0 Then
-        Return True
-    End If
-
-    ' 6. Apply SheetMetal FilletFeatures inside an undoable transaction
+    ' 6. Apply FilletFeature(s)
     Dim Tx As Inventor.Transaction = Nothing
     Try
-        Tx = ThisApplication.TransactionManager.StartTransaction(PlateDoc, "Pre-Join Plate Corner Filleting")
+        Tx = ThisApplication.TransactionManager.StartTransaction(PlateDoc, "Plate Corner Filleting")
+        Dim RadCM As Double = PlateDoc.UnitsOfMeasure.ConvertUnits(FilletConfig.FilletRadiusMM, "mm", "cm")
 
-        Dim PlateRadCM As Double = PlateDoc.UnitsOfMeasure.ConvertUnits(FilletConfig.PlateCornerFilletRadiusMM, "mm", "cm")
-        ApplyFilletBatchWithFallback(SMFeatures, PlateCornerEdges, PlateRadCM, "NIB_AUTO_FILLET_CORNERS")
+        Try
+            Dim Feat As Inventor.FilletFeature = SMFeatures.FilletFeatures.AddSimple(CornerEdgesToFillet, RadCM)
+            Feat.Name = "NIB_AUTO_FILLET_CORNERS"
+            Logger.Success("Created NIB_AUTO_FILLET_CORNERS across " & CornerEdgesToFillet.Count & " corner(s).")
+        Catch
+            ' Per-edge fallback in case one tight corner rejects the radius
+            Logger.Warning("Batch fillet failed; applying per-edge fallback...")
+            Dim Count As Integer = 0
+            For i As Integer = 1 To CornerEdgesToFillet.Count
+                Try
+                    Dim SingleCol As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
+                    SingleCol.Add(CornerEdgesToFillet.Item(i))
+                    Dim Feat As Inventor.FilletFeature = SMFeatures.FilletFeatures.AddSimple(SingleCol, RadCM)
+                    Count += 1
+                    Feat.Name = "NIB_AUTO_FILLET_CORNERS_" & Count.ToString("000")
+                Catch exEdge As Exception
+                    Logger.Debug("Skipped edge " & i & ": " & exEdge.Message)
+                End Try
+            Next
+            Logger.Success("Created " & Count & "/" & CornerEdgesToFillet.Count & " individual corner fillets.")
+        End Try
 
         PlateDoc.Update2(True)
         Tx.End()
         Return True
-
     Catch ex As Exception
-        Logger.Error("Fillet transaction failed on " & PlateFileName & ": " & ex.Message)
+        Logger.Error("Fillet failed on " & PlateFileName & ": " & ex.Message)
         If Tx IsNot Nothing Then Try : Tx.Abort() : Catch : End Try
         Return False
     End Try
 End Function
 
-Sub ApplyFilletBatchWithFallback( _
-    SMFeatures As Inventor.SheetMetalFeatures, _
-    Edges As Inventor.EdgeCollection, _
-    RadiusCM As Double, _
-    FeatureBaseName As String)
-
-    Try
-        Dim Feat As Inventor.FilletFeature = SMFeatures.FilletFeatures.AddSimple(Edges, RadiusCM)
-        Feat.Name = FeatureBaseName
-        Logger.Success("Created " & FeatureBaseName & " across " & Edges.Count & " edge(s).")
-        Exit Sub
-    Catch
-        Logger.Warning("Batch fillet failed for " & FeatureBaseName & "; retrying per-edge...")
-    End Try
-
-    Dim SuccessCount As Integer = 0
-    For i As Integer = 1 To Edges.Count
-        Try
-            Dim SingleEdge As Inventor.EdgeCollection = ThisApplication.TransientObjects.CreateEdgeCollection()
-            SingleEdge.Add(Edges.Item(i))
-            Dim Feat As Inventor.FilletFeature = SMFeatures.FilletFeatures.AddSimple(SingleEdge, RadiusCM)
-            SuccessCount += 1
-            Feat.Name = FeatureBaseName & "_" & SuccessCount.ToString("000")
-        Catch ex As Exception
-            Logger.Debug("Skipped single edge " & i & " in " & FeatureBaseName & ": " & ex.Message)
-        End Try
-    Next
-    Logger.Success("Created " & SuccessCount & "/" & Edges.Count & " individual fillets for " & FeatureBaseName & ".")
-End Sub
-
 
 ' ============================================================
-' CORNER & EDGE GEOMETRY HELPERS
+' CORNER ANGLE & CONCAVITY HELPER
 ' ============================================================
-Function GetEdgeLengthMM(PartDoc As Inventor.PartDocument, Edge As Inventor.Edge) As Double
-    Try
-        Dim Eval As Inventor.CurveEvaluator = Edge.Evaluator
-        Dim MinP As Double = 0, MaxP As Double = 0, LenCM As Double = 0
-        Eval.GetParamExtents(MinP, MaxP)
-        Eval.GetLengthAtParam(MinP, MaxP, LenCM)
-        Return PartDoc.UnitsOfMeasure.ConvertUnits(LenCM, "cm", "mm")
-    Catch
-        Return 0
-    End Try
-End Function
-
-Function AnalyzeCornerGeometry( _
+Function AnalyzeCorner( _
     BroadFace As Inventor.Face, _
     CornerVtx As Inventor.Vertex, _
     Edge1 As Inventor.Edge, _
@@ -302,13 +268,13 @@ Function AnalyzeCornerGeometry( _
         If Bisector.Length < 0.000001 Then Return False
         Bisector.Normalize()
 
+        ' Step 0.2 mm along the bisector: if off the metal face, the corner is CONCAVE
         Dim TestPt As Inventor.Point = ThisApplication.TransientGeometry.CreatePoint( _
             CornerVtx.Point.X + (Bisector.X * 0.02), _
             CornerVtx.Point.Y + (Bisector.Y * 0.02), _
             CornerVtx.Point.Z + (Bisector.Z * 0.02))
 
-        Dim DistToMetalCM As Double = TestPt.DistanceTo(BroadFace.GetClosestPointTo(TestPt))
-        OutIsConcave = (DistToMetalCM > 0.005)
+        OutIsConcave = (TestPt.DistanceTo(BroadFace.GetClosestPointTo(TestPt)) > 0.005)
         Return True
     Catch
         Return False
@@ -337,84 +303,9 @@ Function GetTangentAwayFromVertex(Edge As Inventor.Edge, Vtx As Inventor.Vertex)
     Return Vec
 End Function
 
-Function FindBroadPlanarFace(PartDoc As Inventor.PartDocument, Body As Inventor.SurfaceBody, ThickMM As Double) As Inventor.Face
-    Dim ThresholdMM As Double = Math.Max(ThickMM * 2.0, 1.0)
-    Dim BestFace As Inventor.Face = Nothing
-    Dim BestLongEdges As Integer = -1
-    Dim BestArea As Double = -1
-
-    For Each Face As Inventor.Face In Body.Faces
-        If Face Is Nothing OrElse Face.SurfaceType <> Inventor.SurfaceTypeEnum.kPlaneSurface Then Continue For
-        Dim Area As Double = Face.Evaluator.Area
-        Dim LongCount As Integer = 0
-        For Each LoopObj As Inventor.EdgeLoop In Face.EdgeLoops
-            For Each Edge As Inventor.Edge In LoopObj.Edges
-                If GetEdgeLengthMM(PartDoc, Edge) > ThresholdMM Then LongCount += 1
-            Next
-        Next
-        If LongCount > BestLongEdges OrElse (LongCount = BestLongEdges AndAlso Area > BestArea) Then
-            BestFace = Face
-            BestLongEdges = LongCount
-            BestArea = Area
-        End If
-    Next
-    Return BestFace
-End Function
-
-Function ClassifyEdgeAgainstFaceNormal(Face As Inventor.Face, Edge As Inventor.Edge, ToleranceDeg As Double) As String
-    Try
-        Dim FaceNormal As Inventor.UnitVector = CType(Face.Geometry, Inventor.Plane).Normal
-        Dim Eval As Inventor.CurveEvaluator = Edge.Evaluator
-        Dim MinP As Double = 0, MaxP As Double = 0
-        Eval.GetParamExtents(MinP, MaxP)
-
-        Dim MaxDot As Double = 0
-        For Each F As Double In New Double() {0.1, 0.5, 0.9}
-            Dim Tans() As Double = {}
-            Eval.GetTangent(New Double() {MinP + ((MaxP - MinP) * F)}, Tans)
-            Dim Mag As Double = Math.Sqrt((Tans(0) ^ 2) + (Tans(1) ^ 2) + (Tans(2) ^ 2))
-            If Mag < 0.000001 Then Return "UNAVAILABLE"
-            MaxDot = Math.Max(MaxDot, Math.Abs(((FaceNormal.X * Tans(0)) + (FaceNormal.Y * Tans(1)) + (FaceNormal.Z * Tans(2))) / Mag))
-        Next
-
-        Dim TolRad As Double = ToleranceDeg * Math.PI / 180.0
-        If MaxDot <= Math.Sin(TolRad) Then Return "IN-PLANE"
-        If MaxDot >= Math.Cos(TolRad) Then Return "THICKNESS-DIRECTION"
-        Return "AMBIGUOUS"
-    Catch
-        Return "UNAVAILABLE"
-    End Try
-End Function
-
-Function GetSingleSolidBody(SMDef As Inventor.SheetMetalComponentDefinition) As Inventor.SurfaceBody
-    Dim Found As Inventor.SurfaceBody = Nothing
-    For Each B As Inventor.SurfaceBody In SMDef.SurfaceBodies
-        If B IsNot Nothing AndAlso B.IsSolid Then
-            If Found IsNot Nothing Then Return Nothing
-            Found = B
-        End If
-    Next
-    Return Found
-End Function
-
-Function GetPhysicalPlateThicknessMM(PartDoc As Inventor.PartDocument, SMDef As Inventor.SheetMetalComponentDefinition) As Double
-    Try
-        Return PartDoc.UnitsOfMeasure.ConvertUnits(SMDef.Thickness.Value, "cm", "mm")
-    Catch
-        Return 0
-    End Try
-End Function
-
-Function TryParsePartType(Name As String, ByRef ComponentType As String) As Boolean
-    Dim M = System.Text.RegularExpressions.Regex.Match(Name, "^[0-9]{4}-[A-Za-z]{3}-([A-Za-z]{2})[0-9]{2}-[0-9]{2}$")
-    If Not M.Success Then Return False
-    ComponentType = M.Groups(1).Value.ToUpper()
-    Return True
-End Function
-
 
 ' ============================================================
-' SILENT FILE LOGGER (CONTROLLED BY FilletConfig.EnableDiagnosticLog)
+' SILENT FILE LOGGER
 ' ============================================================
 Sub SaveLogIfEnabled(AssemblyDoc As Inventor.AssemblyDocument)
     If Not FilletConfig.EnableDiagnosticLog Then Exit Sub
@@ -444,20 +335,20 @@ Class Logger
     End Sub
 
     Public Shared Sub Info(Msg As String)
-        Log("INFO", Msg)
-    End Sub
+		Log("INFO", Msg)
+	End Sub
     Public Shared Sub Success(Msg As String)
-        Log("SUCCESS", Msg)
-    End Sub
+		Log("SUCCESS", Msg)
+	End Sub
     Public Shared Sub Warning(Msg As String)
-        Log("WARNING", Msg)
-    End Sub
+		Log("WARNING", Msg)
+	End Sub
     Public Shared Sub [Error](Msg As String)
-        Log("ERROR", Msg)
-    End Sub
+		Log("ERROR", Msg)
+	End Sub
     Public Shared Sub Debug(Msg As String)
-        Log("DEBUG", Msg)
-    End Sub
+		Log("DEBUG", Msg)
+	End Sub
 
     Private Shared Sub Log(Level As String, Msg As String)
         If FilletConfig.EnableDiagnosticLog Then
